@@ -104,6 +104,21 @@ export default class MetadataStore {
   }
 
   /**
+   * Runs `fn` with metadata writes held back until it settles.
+   * Git maps the manifest into memory while staging it, so rewriting the file
+   * underneath a running git command crashes git with SIGBUS.
+   * `fn` must not call `save()`, which would wait on itself.
+   */
+  async withWritesPaused<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.writeQueue.catch(() => undefined).then(fn);
+    this.writeQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /**
    * Loads the metadata from disk.
    */
   async load() {

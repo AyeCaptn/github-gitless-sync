@@ -1147,7 +1147,9 @@ export default class SyncManager {
     await this.pruneUnsyncableMetadata();
 
     const syncMessage = this.buildCommitMessage("Sync");
-    await gitCliSync.syncBranch(syncMessage);
+    await this.metadataStore.withWritesPaused(() =>
+      gitCliSync.syncBranch(syncMessage),
+    );
 
     const { files: headFiles } = await gitCliSync.getHeadRepoContent();
     const files = await this.filterRemoteRepoFiles(headFiles);
@@ -1176,10 +1178,12 @@ export default class SyncManager {
     });
 
     const metadataContent = serializeMetadata(metadata);
-    await gitCliSync.updateMetadataAndPush({
-      metadataContent,
-      message: this.buildCommitMessage("Sync metadata"),
-    });
+    await this.metadataStore.withWritesPaused(() =>
+      gitCliSync.updateMetadataAndPush({
+        metadataContent,
+        message: this.buildCommitMessage("Sync metadata"),
+      }),
+    );
 
     this.metadataStore.data = metadata;
     await this.metadataStore.save();

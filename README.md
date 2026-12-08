@@ -80,6 +80,8 @@ Use **Sync with GitHub** to resolve them. Automatic non-overlapping merges and y
 On systems where `git` is installed and accessible, the plugin will automatically use the vault's real local git repository for sync operations.
 This keeps the local branch and refs in sync with GitHub instead of syncing through a temporary repository.
 In git CLI mode, the sync metadata file is regenerated from the final git state after each sync so API-based clients can keep working against the same repository.
+The token is passed to git through its environment, only for fetch, push and `ls-remote` against an HTTPS remote; SSH remotes use your SSH setup.
+If a git process crashes or is killed and leaves `.git/index.lock` behind, the plugin removes that lock. It also removes an `index.lock` older than 10 minutes and retries.
 If `git` is not available, it falls back to the GitHub REST API, so it still works on mobile and other environments without `git`.
 
 ![Sync button](./assets/sync_button.png)
