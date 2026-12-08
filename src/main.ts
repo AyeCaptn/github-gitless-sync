@@ -3,12 +3,14 @@ import {
   Plugin,
   WorkspaceLeaf,
   Notice,
+  SecretStorage,
   apiVersion,
   requireApiVersion,
 } from "obsidian";
 import {
   GitHubSyncSettings,
   DEFAULT_SETTINGS,
+  DEFAULT_TOKEN_SECRET_ID,
   normalizeSyncInterval,
 } from "./settings/settings";
 import GitHubSyncSettingsTab from "./settings/tab";
@@ -54,16 +56,36 @@ export default class GitHubSyncPlugin extends Plugin {
   private unloaded = false;
   private syncIntervalId: number | null = null;
   private lastAutomaticSync = 0;
+  // Token on Obsidian builds without a keychain, kept in this device's local storage.
+  private localToken = "";
 
   async onUserEnable() {
-    if (
-      this.settings.githubToken === "" ||
-      this.settings.githubOwner === "" ||
-      this.settings.githubRepo === "" ||
-      this.settings.githubBranch === ""
-    ) {
+    if (!(await this.isConfigured())) {
       new Notice("Go to settings to configure syncing");
     }
+  }
+
+  /**
+   * The token is only needed for the GitHub API. Git-backed sync uses the
+   * repository's own credentials, such as an SSH key.
+   */
+  async isConfigured() {
+    if (
+      !this.settings.githubOwner ||
+      !this.settings.githubRepo ||
+      !this.settings.githubBranch
+    ) {
+      return false;
+    }
+    return (
+      this.settings.githubToken !== "" ||
+      !(await this.syncManager.needsToken())
+    );
+  }
+
+  /** Obsidian's keychain, available from Obsidian 1.11.4. */
+  get secretStorage(): SecretStorage | null {
+    return (this.app as { secretStorage?: SecretStorage }).secretStorage ?? null;
   }
 
   getConflictsView(): ConflictsResolutionView | null {
@@ -268,15 +290,12 @@ export default class GitHubSyncPlugin extends Plugin {
       }
       return false;
     }
-    if (
-      !this.settings.githubToken ||
-      !this.settings.githubOwner ||
-      !this.settings.githubRepo ||
-      !this.settings.githubBranch
-    ) {
+    if (!(await this.isConfigured())) {
       if (!background) new Notice("Sync plugin not configured");
       return false;
     }
+    // Another sync may have started while the configuration check awaited.
+    if (this.unloaded || this.syncInProgress) return false;
 
     this.syncInProgress = true;
     this.backgroundSync = background;
@@ -466,12 +485,7 @@ export default class GitHubSyncPlugin extends Plugin {
   }
 
   async showSyncStatus() {
-    if (
-      this.settings.githubToken === "" ||
-      this.settings.githubOwner === "" ||
-      this.settings.githubRepo === "" ||
-      this.settings.githubBranch === ""
-    ) {
+    if (!(await this.isConfigured())) {
       new Notice("Sync plugin not configured");
       return;
     }
@@ -498,34 +512,63 @@ export default class GitHubSyncPlugin extends Plugin {
       await this.loadData(),
     ) as GitHubSyncSettings;
     savedSettings.syncInterval = normalizeSyncInterval(savedSettings.syncInterval);
-    let token = window.localStorage.getItem(this.getTokenStorageKey()) || "";
+    const storedToken =
+      savedSettings.githubToken ||
+      window.localStorage.getItem(this.getTokenStorageKey()) ||
+      "";
+    const hadTokenInData = savedSettings.githubToken !== "";
+    const { githubToken: _token, ...settings } = savedSettings;
+    this.settings = settings as GitHubSyncSettings;
 
-    if (savedSettings.githubToken !== "") {
-      token = savedSettings.githubToken;
-      window.localStorage.setItem(this.getTokenStorageKey(), token);
-      savedSettings.githubToken = "";
-      await this.saveData(savedSettings);
+    // The token is read on every use so keychain changes apply immediately,
+    // and it is not enumerable so it is never written to data.json.
+    Object.defineProperty(this.settings, "githubToken", {
+      enumerable: false,
+      get: () => this.readToken(),
+      set: (value: string) => {
+        if (this.secretStorage === null) this.localToken = value;
+      },
+    });
+
+    const secretStorage = this.secretStorage;
+    let migrated = hadTokenInData;
+    if (secretStorage === null) {
+      this.localToken = storedToken;
+    } else if (storedToken !== "") {
+      // Move a token from data.json or local storage into the keychain once.
+      // A keychain entry that already exists on this device wins.
+      const secretId = this.settings.githubTokenSecret || DEFAULT_TOKEN_SECRET_ID;
+      if (!secretStorage.getSecret(secretId)) {
+        secretStorage.setSecret(secretId, storedToken);
+      }
+      this.settings.githubTokenSecret = secretId;
+      window.localStorage.removeItem(this.getTokenStorageKey());
+      migrated = true;
     }
 
-    this.settings = {
-      ...savedSettings,
-      githubToken: token,
-    };
+    if (migrated) {
+      await this.saveSettings();
+    }
+  }
+
+  private readToken() {
+    const secretStorage = this.secretStorage;
+    if (secretStorage === null) {
+      return this.localToken;
+    }
+    const secretId = this.settings.githubTokenSecret;
+    return secretId ? secretStorage.getSecret(secretId) ?? "" : "";
   }
 
   async saveSettings() {
-    if (this.settings.githubToken === "") {
-      window.localStorage.removeItem(this.getTokenStorageKey());
-    } else {
-      window.localStorage.setItem(
-        this.getTokenStorageKey(),
-        this.settings.githubToken,
-      );
+    if (this.secretStorage === null) {
+      if (this.localToken === "") {
+        window.localStorage.removeItem(this.getTokenStorageKey());
+      } else {
+        window.localStorage.setItem(this.getTokenStorageKey(), this.localToken);
+      }
     }
-    await this.saveData({
-      ...this.settings,
-      githubToken: "",
-    });
+    await this.saveData({ ...this.settings });
   }
 
   startSyncInterval() {

@@ -45,7 +45,7 @@ You must also configure the plugin settings before syncing.
 
 These settings are mandatory:
 
-- Your GitHub Token (see below)
+- Your GitHub Token (see below), unless the vault is a git repository and `git` is installed
 - Repository owner
 - Repository name
 - Repository branch
@@ -54,12 +54,16 @@ If any of this is not set sync won't start.
 
 ### Token
 
-A GitHub Fine-grained token is required to sync with your repository. You can create one by clicking [here](https://github.com/settings/personal-access-tokens/new).
+A GitHub Fine-grained token is required to sync through the GitHub API, which is what mobile devices use.
+Desktops where the vault is a git repository and `git` is installed sync with the repository's own credentials, such as an SSH key, and need no token. You can create one by clicking [here](https://github.com/settings/personal-access-tokens/new).
 The token must have the `Contents` permission set to `Read and write` like in the screenshot below.
 
 ![GitHub Fine-grained token](./assets/token_permissions.png)
 
-I also suggest creating the token with access only to your sync repo.
+Give the token access only to your sync repo, and set an expiration date.
+
+On Obsidian 1.11.4 and newer the token lives in Obsidian's keychain (Settings → Keychain). The plugin settings only store the secret's name, which syncs with the vault, so add the secret once on each device that needs it.
+Tokens that earlier versions kept in `data.json` or local storage are moved into the keychain automatically.
 
 ### Sync modes
 
@@ -112,7 +116,7 @@ It will sync the whole folder, that is `.obsidian` by default, including all plu
 Note that the `.obsidian` folder will always be present, this happens because the plugin
 needs to store some metadata to correctly sync.
 
-The GitHub token is stored only on the local device and is not written to the synced repository.
+The GitHub token is stored only on the local device, in Obsidian's keychain when available, and is not written to the synced repository.
 Other plugins may still store sensitive settings in `.obsidian`, so review what you sync before using a public repo.
 
 ### Reset

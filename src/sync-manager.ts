@@ -117,6 +117,11 @@ export default class SyncManager {
     return this.gitCliSyncPromise;
   }
 
+  /** Only API sync needs a token; git-backed sync uses the repo's credentials. */
+  async needsToken() {
+    return (await this.getGitCliSync()) === null;
+  }
+
   private async getRepoContent({ retry = false } = {}): Promise<RepoContent> {
     const gitCliSync = await this.getGitCliSync();
     if (gitCliSync !== null) {

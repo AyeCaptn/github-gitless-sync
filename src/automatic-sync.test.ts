@@ -7,9 +7,14 @@ import { DEFAULT_SETTINGS, GitHubSyncSettings, normalizeSyncInterval } from "./s
 const require = createRequire(import.meta.url);
 const proxyquire = require("proxyquire").noCallThru();
 
-async function setup(t: TestContext, settings: Partial<GitHubSyncSettings> = {}) {
+async function setup(
+  t: TestContext,
+  settings: Partial<GitHubSyncSettings> = {},
+  { secrets, localToken }: { secrets?: Map<string, string>; localToken?: string } = {},
+) {
   const clock = sinon.useFakeTimers({ now: 1_000_000, toFake: ["Date", "setInterval", "clearInterval"] });
   const storage = new Map<string, string>();
+  if (localToken) storage.set("github-gitless-sync:vault:githubToken", localToken);
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
   const originalDocument = Object.getOwnPropertyDescriptor(globalThis, "document");
   Object.defineProperty(globalThis, "window", { configurable: true, value: {
@@ -31,10 +36,16 @@ async function setup(t: TestContext, settings: Partial<GitHubSyncSettings> = {})
     firstSync: sinon.stub().resolves(true),
     sync: sinon.stub().resolves(true),
     resetMetadata: async () => {},
+    needsToken: sinon.stub().resolves(true),
   };
   class Plugin {
     app = {
       vault: { on: () => ({}), getName: () => "vault" },
+      ...(secrets ? { secretStorage: {
+        getSecret: (id: string) => secrets.get(id) ?? null,
+        setSecret: (id: string, value: string) => { secrets.set(id, value); },
+        listSecrets: () => [...secrets.keys()],
+      } } : {}),
       workspace: {
         onLayoutReady: (callback: () => void) => { ready = callback; },
         on: () => ({}),
@@ -83,7 +94,7 @@ async function setup(t: TestContext, settings: Partial<GitHubSyncSettings> = {})
     else Reflect.deleteProperty(globalThis, "document");
   });
   await plugin.onload();
-  return { plugin, clock, manager, events, notices, saved, ready };
+  return { plugin, clock, manager, events, notices, saved, ready, storage };
 }
 
 test("waits for layout and runs first sync automatically with local-only token persistence", async (t) => {
@@ -93,9 +104,56 @@ test("waits for layout and runs first sync automatically with local-only token p
   s.ready();
   await s.clock.tickAsync(0);
   assert.deepEqual({ beforeReady, calls: s.manager.firstSync.callCount,
-    firstSync: s.plugin.settings.firstSync, persisted: s.saved.at(-1)?.githubToken,
+    firstSync: s.plugin.settings.firstSync, persisted: "githubToken" in (s.saved.at(-1) ?? {}),
     listenerStarted: s.manager.startEventsListener.calledOnce, notices: s.notices,
-  }, { beforeReady: 0, calls: 1, firstSync: false, persisted: "", listenerStarted: true, notices: [] });
+  }, { beforeReady: 0, calls: 1, firstSync: false, persisted: false, listenerStarted: true, notices: [] });
+});
+
+test("moves a token from data.json into the keychain", async (t) => {
+  const secrets = new Map<string, string>();
+  const s = await setup(t, {}, { secrets });
+  const saved = s.saved.at(-1) ?? ({} as GitHubSyncSettings);
+  assert.deepEqual({
+    secret: secrets.get("github-gitless-sync-token"),
+    secretName: saved.githubTokenSecret,
+    persisted: "githubToken" in saved,
+    token: s.plugin.settings.githubToken,
+  }, {
+    secret: "local-token",
+    secretName: "github-gitless-sync-token",
+    persisted: false,
+    token: "local-token",
+  });
+});
+
+test("moves a local-storage token into the keychain but keeps an existing secret", async (t) => {
+  const secrets = new Map([["vault-token", "keychain-token"]]);
+  const s = await setup(t, { githubToken: "", githubTokenSecret: "vault-token" }, {
+    secrets,
+    localToken: "old-local-token",
+  });
+  assert.deepEqual({
+    token: s.plugin.settings.githubToken,
+    localStorage: s.storage.size,
+  }, { token: "keychain-token", localStorage: 0 });
+
+  secrets.set("vault-token", "rotated-token");
+  assert.equal(s.plugin.settings.githubToken, "rotated-token");
+});
+
+test("git-backed sync runs without a token", async (t) => {
+  const s = await setup(t, { githubToken: "", firstSync: false }, { secrets: new Map() });
+  s.manager.needsToken.resolves(false);
+  s.ready();
+  await s.clock.tickAsync(0);
+  assert.equal(s.manager.sync.callCount, 1);
+});
+
+test("API sync without a token stays unconfigured", async (t) => {
+  const s = await setup(t, { githubToken: "", firstSync: false }, { secrets: new Map() });
+  s.ready();
+  await s.clock.tickAsync(0);
+  assert.equal(s.manager.sync.callCount, 0);
 });
 
 test("regular intervals use the normal sync lifecycle without success notices", async (t) => {
