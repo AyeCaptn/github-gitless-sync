@@ -23,16 +23,29 @@ type GitCommandOptions = {
   indexFile?: string;
 };
 
+// Commands that talk to the remote and may need the token.
+const NETWORK_COMMANDS = new Set(["fetch", "ls-remote", "push"]);
+
+// A git command holds index.lock for seconds at most. A lock this old was left
+// behind by a git process that crashed or was killed.
+const STALE_INDEX_LOCK_MS = 10 * 60 * 1000;
+
 export function getGitErrorMessage(
   stderr: Buffer | string,
   stdout: Buffer | string,
   exitCode?: number | string | null,
+  signal?: string | null,
 ) {
   const stderrText = Buffer.isBuffer(stderr) ? stderr.toString("utf8") : stderr;
   const stdoutText = Buffer.isBuffer(stdout) ? stdout.toString("utf8") : stdout;
-  return (
-    stderrText || stdoutText || `Git exited with code ${exitCode ?? "unknown"}`
-  ).trim();
+  const fallback = signal
+    ? `Git was terminated by ${signal}`
+    : `Git exited with code ${exitCode ?? "unknown"}`;
+  return (stderrText || stdoutText || fallback).trim();
+}
+
+export function isIndexLockError(message: string) {
+  return /index\.lock'?: File exists/.test(message);
 }
 
 function getNodeRequire(): NodeRequireFunction | null {
@@ -68,6 +81,7 @@ export class GitCliError extends Error {
   constructor(
     message: string,
     public status?: number,
+    public signal?: string | null,
   ) {
     super(message);
   }
@@ -81,6 +95,8 @@ export default class GitCliSync {
   private repoDir: string;
   private repoPathPrefix: string = "";
   private remoteName: string | null = null;
+  private remoteUsesHttps = true;
+  private indexLockPath: string | null = null;
   private ensureRepoPromise: Promise<void> | null = null;
 
   constructor(
@@ -361,16 +377,31 @@ export default class GitCliSync {
     return `https://github.com/${encodeURIComponent(this.settings.githubOwner)}/${encodeURIComponent(this.settings.githubRepo)}.git`;
   }
 
-  private authArgs() {
+  /**
+   * Passes the token through git's environment config instead of `-c`, so it
+   * never appears in process listings or crash reports. Only commands that
+   * contact an HTTPS remote get it.
+   */
+  private authEnv(args: string[]): NodeJS.ProcessEnv {
+    if (
+      !this.remoteUsesHttps ||
+      !this.settings.githubToken ||
+      !NETWORK_COMMANDS.has(args[0])
+    ) {
+      return {};
+    }
+
     const basicAuth = Buffer.from(
       `x-access-token:${this.settings.githubToken}`,
       "utf8",
     ).toString("base64");
+    const index = Number(process.env.GIT_CONFIG_COUNT) || 0;
 
-    return [
-      "-c",
-      `http.https://github.com/.extraheader=AUTHORIZATION: basic ${basicAuth}`,
-    ];
+    return {
+      GIT_CONFIG_COUNT: String(index + 1),
+      [`GIT_CONFIG_KEY_${index}`]: "http.https://github.com/.extraheader",
+      [`GIT_CONFIG_VALUE_${index}`]: `AUTHORIZATION: basic ${basicAuth}`,
+    };
   }
 
   private remoteTrackingRef() {
@@ -422,6 +453,9 @@ export default class GitCliSync {
       this.repoPathPrefix =
         relativePrefix === "" ? "" : normalizePath(relativePrefix.replace(/\\/g, "/"));
 
+      const gitDir = (await this.runGitText(["rev-parse", "--absolute-git-dir"])).trim();
+      this.indexLockPath = path.join(gitDir, "index.lock");
+
       const remoteNames = (await this.runGitText(["remote"]))
         .split("\n")
         .map((name) => name.trim())
@@ -435,6 +469,7 @@ export default class GitCliSync {
         ).trim();
         if (this.normalizeGitHubRepoSlug(remoteUrl) === configuredRepoSlug) {
           this.remoteName = remoteName;
+          this.remoteUsesHttps = /^https:\/\//i.test(remoteUrl);
           break;
         }
       }
@@ -872,13 +907,62 @@ export default class GitCliSync {
     logErrors = true,
     options: GitCommandOptions = {},
   ): Promise<{ stdout: Buffer | string; stderr: Buffer | string }> {
-    const { childProcess } = this.modules as NodeModules;
     const cwd = options.cwd || this.repoDir;
+    const startedAt = Date.now();
+    let error: unknown;
 
-    return await new Promise((resolve, reject) => {
+    try {
+      return await this.spawnGit(args, encoding, cwd, options);
+    } catch (err) {
+      error = err;
+    }
+
+    if (error instanceof GitCliError && error.signal) {
+      // A git process killed mid-write leaves its lock behind, and every
+      // later command fails until it is removed.
+      await this.removeIndexLock(
+        options,
+        (lockMtimeMs) => lockMtimeMs >= startedAt - 1000,
+        `Removed index lock left by git terminated with ${error.signal}`,
+      );
+    } else if (
+      error instanceof GitCliError &&
+      isIndexLockError(error.message) &&
+      (await this.removeIndexLock(
+        options,
+        (lockMtimeMs) => Date.now() - lockMtimeMs > STALE_INDEX_LOCK_MS,
+        "Removed stale index lock",
+      ))
+    ) {
+      try {
+        return await this.spawnGit(args, encoding, cwd, options);
+      } catch (retryErr) {
+        error = retryErr;
+      }
+    }
+
+    if (logErrors) {
+      await this.logger.error("Git command failed", {
+        args,
+        cwd,
+        output: error instanceof Error ? error.message : String(error),
+      });
+    }
+    throw error;
+  }
+
+  private spawnGit(
+    args: string[],
+    encoding: "utf8" | "buffer",
+    cwd: string,
+    options: GitCommandOptions,
+  ): Promise<{ stdout: Buffer | string; stderr: Buffer | string }> {
+    const { childProcess } = this.modules as NodeModules;
+
+    return new Promise((resolve, reject) => {
       childProcess.execFile(
         "git",
-        [...this.authArgs(), ...args],
+        args,
         {
           cwd,
           encoding: encoding as any,
@@ -886,25 +970,51 @@ export default class GitCliSync {
             ...process.env,
             GIT_TERMINAL_PROMPT: "0",
             ...(options.indexFile ? { GIT_INDEX_FILE: options.indexFile } : {}),
+            ...this.authEnv(args),
           },
           maxBuffer: 20 * 1024 * 1024,
         },
-        async (error, stdout, stderr) => {
+        (error, stdout, stderr) => {
           if (error) {
-            const message = getGitErrorMessage(stderr, stdout, error.code);
-            if (logErrors) {
-              await this.logger.error("Git command failed", {
-                args,
-                cwd,
-                output: message,
-              });
-            }
-            reject(new GitCliError(message));
+            const message = getGitErrorMessage(
+              stderr,
+              stdout,
+              error.code,
+              error.signal,
+            );
+            reject(new GitCliError(message, undefined, error.signal));
             return;
           }
           resolve({ stdout, stderr });
         },
       );
     });
+  }
+
+  private async removeIndexLock(
+    options: GitCommandOptions,
+    shouldRemove: (lockMtimeMs: number) => boolean,
+    reason: string,
+  ) {
+    const lockPath = options.indexFile
+      ? `${options.indexFile}.lock`
+      : this.indexLockPath;
+    if (lockPath === null) {
+      return false;
+    }
+
+    const { fs } = this.modules as NodeModules;
+    try {
+      const stats = await fs.stat(lockPath);
+      if (!shouldRemove(stats.mtimeMs)) {
+        return false;
+      }
+      await fs.rm(lockPath, { force: true });
+    } catch (_err) {
+      return false;
+    }
+
+    await this.logger.warn(reason, lockPath);
+    return true;
   }
 }
