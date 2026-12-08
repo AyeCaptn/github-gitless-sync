@@ -5,6 +5,7 @@ import {
   TextComponent,
   Modal,
   Notice,
+  SecretComponent,
 } from "obsidian";
 import GitHubSyncPlugin from "src/main";
 import { copyToClipboard } from "src/utils";
@@ -17,21 +18,34 @@ export default class GitHubSyncSettingsTab extends PluginSettingTab {
     this.plugin = plugin;
   }
 
-  display(): void {
-    const { containerEl } = this;
+  private displayTokenSetting(containerEl: HTMLElement) {
+    const description =
+      "A fine-grained token limited to this repository with read and write access to Contents. " +
+      "Only needed when git is unavailable, such as on mobile; with git installed, the plugin uses the repository's own credentials.";
 
-    containerEl.empty();
-
-    new Setting(containerEl).setName("Remote Repository").setHeading();
+    if (this.plugin.secretStorage !== null) {
+      new Setting(containerEl)
+        .setName("GitHub token")
+        .setDesc(
+          `${description} Pick or create a secret in Obsidian's keychain; only its name is synced, so set it once on each device.`,
+        )
+        .addComponent((el) =>
+          new SecretComponent(this.app, el)
+            .setValue(this.plugin.settings.githubTokenSecret)
+            .onChange(async (value) => {
+              this.plugin.settings.githubTokenSecret = value ?? "";
+              await this.plugin.saveSettings();
+            }),
+        );
+      return;
+    }
 
     let tokenInput: TextComponent;
     new Setting(containerEl)
       .setName("GitHub token")
-      .setDesc(
-        "A personal access token or a fine-grained token with read and write access to your repository. The token is stored only on this device and is not synced to GitHub.",
-      )
+      .setDesc(`${description} Stored only on this device and not synced.`)
       .addButton((button) =>
-        button.setIcon("eye-off").onClick((e) => {
+        button.setIcon("eye-off").onClick(() => {
           if (tokenInput.inputEl.type === "password") {
             tokenInput.inputEl.type = "text";
             button.setIcon("eye");
@@ -51,6 +65,16 @@ export default class GitHubSyncSettingsTab extends PluginSettingTab {
           }).inputEl.type = "password";
         tokenInput = text;
       });
+  }
+
+  display(): void {
+    const { containerEl } = this;
+
+    containerEl.empty();
+
+    new Setting(containerEl).setName("Remote Repository").setHeading();
+
+    this.displayTokenSetting(containerEl);
 
     new Setting(containerEl)
       .setName("Owner")
